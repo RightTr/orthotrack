@@ -1,5 +1,6 @@
 """Browser UI for drawing routes and generating saved DOP tiles."""
 import argparse
+from functools import lru_cache
 import json
 import subprocess
 import sys
@@ -17,10 +18,9 @@ ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT))
 from dataset_pipline.route_editor.tiles import accept_candidate,crop_candidate,scene_names,source_info
 from dataset_pipline.loader import SceneLoader
-from dataset_pipline.planner import preview_route
-from dataset_pipline.trajectory import make_forward_poses,plan_altitude
-from dataset_pipline.collision import dsm_heights
-from dataset_pipline.utils import crop_dop,frustum_hits
+from dataset_pipline.planner import preview_route, altitude_profile
+from dataset_pipline.trajectory import check_tilt, make_forward_poses
+from dataset_pipline.utils import crop_dop,frustum_hits,view_warning
 
 PAGE=Path(__file__).with_name('index.html')
 mesh_height_cache={}
@@ -47,43 +47,70 @@ def tile_catalog(root,ref_path):
                        'height_agl_m':cfg['trajectory']['height_agl_m'],
                        'agl_max_m':cfg['trajectory']['reference_agl_max_m'],
                        'tilt_deg':cfg['trajectory']['tilt_from_nadir_deg'],
-                       'camera_center_weight':cfg['trajectory'].get('camera_center_weight',.5),
-                       'heading_lookahead_m':cfg['trajectory'].get('heading_lookahead_m',35.),
+                       'tilt_min':cfg['trajectory'].get('minimum_tilt_from_nadir_deg', 0.),
+                       'tilt_max':cfg['trajectory'].get('maximum_tilt_from_nadir_deg', 70.),
+                       'camera_center_weight':cfg['trajectory'].get('camera_center_weight',0.),
+                       'max_speed_mps':cfg['trajectory']['max_speed_mps'],
+                       'max_turn_rate_deg_s':cfg['trajectory']['max_turn_rate_deg_s'],
                        'frames':cfg['sequence']['frames'],
                        'sequence':cfg['sequence'],'trajectory':cfg['trajectory']}
     return catalog
 
 
-def dop_view_preview(tile,points,height,tilt,aim,frames):
-    cfg=yaml.safe_load(tile['config'].read_text())
-    cfg['sequence']['frames']=int(frames)
-    plan=cfg['trajectory'];height=float(height);tilt=float(tilt)
-    if not plan['reference_agl_min_m']<=height<=plan['reference_agl_max_m']:
-        raise ValueError('Height must stay within the reference AGL range')
-    if not 20<=tilt<=30:raise ValueError('Camera tilt must be between 20° and 30° from nadir')
-    if not 0<=aim<=1:raise ValueError('Camera aim must be between path and tile center')
-    plan['camera_center_weight']=aim
-    x0,y0,x1,y1=tile['bounds_local']
-    local_xy=np.column_stack((x0+points[:,0]*(x1-x0),y1-points[:,1]*(y1-y0)))
-    offset=np.asarray(tile['utm_offset'],float);world_xy=local_xy+offset[:2]
-    world_bounds=np.asarray(tile['bounds_local'],float)+np.tile(offset[:2],2)
-    route=preview_route(world_xy,world_bounds,cfg['sequence']['frames'],cfg['sequence']['fps'],plan)
-    loader=SceneLoader(cfg['map']['reference_scene'],load_mesh=False)
-    dsm,dsm_bounds=loader.dsm();dsm_bounds=np.asarray(dsm_bounds,float)
-    terrain=float(np.nanmedian(dsm[dsm>-9000]))+offset[2]+cfg['map']['vertical_offset_m']
-    positions=np.column_stack((route['xy'],np.full(len(route['xy']),terrain+height)))
-    local=positions-offset
-    roof=dsm_heights(dsm,dsm_bounds,local[:,:2])
-    local[:,2]=plan_altitude(roof,height+cfg['map']['vertical_offset_m'],
-        plan['safe_distance_m'],plan['max_vertical_speed_mps'],cfg['sequence']['fps'])
-    plan['look_at_center_xy']=((world_bounds[:2]+world_bounds[2:])/2-offset[:2]).tolist()
-    plan['look_at_z']=float(np.nanmedian(roof)+cfg['map']['vertical_offset_m'])
-    plan['camera_tilt_lock_deg']=tilt
-    rotations=make_forward_poses(local,cfg)
+def editor_route(tile, submitted):
+    """Use one local coordinate system and motion profile for every web preview."""
+    cfg = yaml.safe_load(tile['config'].read_text())
+    plan = cfg['trajectory']
+    plan.pop('heading_lookahead_m', None)
+    plan.setdefault('camera_center_weight', 0.)
+    points = np.asarray(submitted['points'], float)
+    if points.ndim != 2 or points.shape[1] != 2 or not 4 <= len(points) <= 20000:
+        raise ValueError('Draw a continuous route with at least four points')
+    if not np.isfinite(points).all() or np.any(points < 0) or np.any(points > 1):
+        raise ValueError('Route points must stay inside the DOP')
+    pixel = points * [tile['width'], tile['height']]
+    if np.linalg.norm(np.diff(pixel, axis=0), axis=1).sum() < 20:
+        raise ValueError('Draw a longer route')
+    frames = int(submitted.get('frames', tile['frames']))
+    if not 2 <= frames <= 20000:
+        raise ValueError('Frame count must be between 2 and 20000')
+    cfg['sequence']['frames'] = frames
+    for key in ('height_agl_m', 'tilt_from_nadir_deg', 'camera_center_weight',
+                'max_speed_mps', 'max_turn_rate_deg_s'):
+        plan[key] = float(submitted.get(key, plan[key]))
+        if not np.isfinite(plan[key]):
+            raise ValueError(f'Invalid {key}')
+    if plan['height_agl_m'] <= 0:
+        raise ValueError('Height AGL must be positive')
+    check_tilt(plan)
+    x0, y0, x1, y1 = tile['bounds_local']
+    local = points * [x1-x0, y0-y1] + [x0, y1]
+    route = preview_route(local, tile['bounds_local'], frames, cfg['sequence']['fps'], plan)
+    return cfg, route, points, pixel, local
+
+
+@lru_cache(maxsize=32)
+def mesh_extent(path, modified_ns):
+    with np.load(path) as data:
+        xy = data['vertices'][:, :2]
+        return np.r_[xy.min(0), xy.max(0)]
+
+
+def dop_view_preview(tile, cfg, route):
+    plan = cfg['trajectory']
+    loader = SceneLoader(cfg['map']['reference_scene'], load_mesh=False)
+    dsm, dsm_bounds = loader.dsm()
+    roof, altitude = altitude_profile(route['xy'], cfg, dsm, dsm_bounds)
+    local = np.column_stack((route['xy'], altitude))
+    crop = np.asarray(tile['bounds_local'], float)
+    center = (crop[:2] + crop[2:]) / 2
+    plan['look_at_center_xy'] = center + np.asarray(plan.get('look_at_center_offset_xy_m', [0., 0.]))
+    plan['look_at_z'] = float(np.nanmedian(roof) + cfg['map']['vertical_offset_m'])
+    plan['camera_tilt_lock_deg'] = plan['tilt_from_nadir_deg']
+    rotations = make_forward_poses(local, cfg)
     hits=frustum_hits(local,rotations,float(np.nanmedian(roof)),cfg,dsm,dsm_bounds)
     ground_hits=hits[np.isfinite(hits[:,:,0])]
     if not len(ground_hits):raise ValueError('Camera view does not intersect the ground')
-    crop=np.asarray(tile['bounds_local'],float);center=(crop[:2]+crop[2:])/2
     half=(crop[2:]-crop[:2])*plan.get('max_view_crop_scale',5.)/2
     bounds=np.r_[np.minimum(ground_hits.min(0),local[:,:2].min(0))-10,
                  np.maximum(ground_hits.max(0),local[:,:2].max(0))+10]
@@ -101,25 +128,26 @@ def dop_view_preview(tile,points,height,tilt,aim,frames):
     valid=np.isfinite(hits[:,:,0]);coverage=float(overlap[valid].mean())
     ok,encoded=cv2.imencode('.jpg',view,[cv2.IMWRITE_JPEG_QUALITY,88])
     if not ok:raise ValueError('Cannot encode DOP view preview')
-    return encoded.tobytes(),coverage,actual
+    mesh = (loader.root / 'mesh.npz').resolve()
+    render_bounds = np.r_[np.minimum(crop[:2], ground_hits.min(0)),
+                          np.maximum(crop[2:], ground_hits.max(0))]
+    warning = view_warning(render_bounds, dsm_bounds, mesh_extent(mesh, mesh.stat().st_mtime_ns), texture)
+    if not warning and coverage < plan.get('min_view_overlap_fraction', .35):
+        warning = f'Camera view overlap with selected tile is too low ({coverage:.1%}).'
+    return encoded.tobytes(),coverage,actual,warning
 
 
-def height_view_preview(tile,points,height,frames):
+def height_view_preview(cfg,route):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     from matplotlib.collections import LineCollection
     from matplotlib.colors import Normalize
     from scipy.ndimage import distance_transform_edt
-    cfg=yaml.safe_load(tile['config'].read_text());cfg['sequence']['frames']=int(frames);ref=Path(cfg['map']['reference_scene'])
-    offset=np.asarray(tile['utm_offset'],float);x0,y0,x1,y1=tile['bounds_local']
-    points=np.asarray(points,float);world_xy=np.column_stack((x0+points[:,0]*(x1-x0),y1-points[:,1]*(y1-y0)))+offset[:2]
-    route=preview_route(world_xy,np.asarray(tile['bounds_local'])+np.tile(offset[:2],2),
-                        cfg['sequence']['frames'],cfg['sequence']['fps'],cfg['trajectory'])
-    loader=SceneLoader(ref,load_dsm=True,load_mesh=False);dsm,dsm_bounds=loader.dsm()
-    local_xy=route['xy']-offset[:2];roof=dsm_heights(dsm,np.asarray(dsm_bounds),local_xy)
-    local_z=plan_altitude(roof,float(height)+cfg['map']['vertical_offset_m'],
-        cfg['trajectory']['safe_distance_m'],cfg['trajectory']['max_vertical_speed_mps'],cfg['sequence']['fps'])
+    ref = Path(cfg['map']['reference_scene'])
+    loader = SceneLoader(ref, load_mesh=False)
+    local_xy = route['xy']
+    roof, local_z = altitude_profile(local_xy, cfg, *loader.dsm())
     key=str(ref)
     if key not in mesh_height_cache:
         with np.load(ref/'mesh.npz') as data:vertices=data['vertices'].astype(np.float32)
@@ -155,12 +183,13 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ref-path',type=Path,required=True,
                         help='Reference scene root or one scene directory')
-    parser.add_argument('--save-path',type=Path,
+    parser.add_argument('--save-path',type=Path,default=Path('/mnt/Data/RIght/MovingDrone_Final'),
                         help='Tile output root or one scene directory')
     parser.add_argument('--host',default='127.0.0.1')
     parser.add_argument('--port',type=int,default=8765)
     args=parser.parse_args()
-    args.ref_path=args.ref_path.resolve();args.save_path=(args.save_path or args.ref_path).resolve()
+    args.ref_path=args.ref_path.resolve();args.save_path=args.save_path.resolve()
+    args.save_path.mkdir(parents=True, exist_ok=True)
     lock=Lock()
     render_lock=Lock()
     height_lock=Lock()
@@ -225,77 +254,57 @@ def main():
                     return self.reply(200,{'name':name,'config':str(config_path)})
                 kind,_,name=path.lstrip('/').partition('/')
                 tile=tile_catalog(args.save_path,args.ref_path).get(name)
-                if kind=='plan-preview' and tile is not None:
-                    if not tile['route'].is_file():raise ValueError('Save a route before planning the preview')
-                    if not render_lock.acquire(blocking=False):return self.reply(409,{'error':'A GPU render is already running'})
+                if kind in ('plan-preview', 'generate') and tile is not None:
+                    if not tile['route'].is_file():
+                        raise ValueError('Save a route before rendering')
+                    action = 'preview' if kind == 'plan-preview' else 'generate'
+                    command = [sys.executable, str(ROOT/'dataset_pipline/pipeline.py'),
+                               action, '--config', str(tile['config'])]
+                    if action == 'generate':
+                        if submitted.get('depth', True):
+                            command.append('--depth')
+                        if not submitted.get('rgb', True):
+                            if '--depth' not in command:
+                                raise ValueError('Select RGB, depth, or both')
+                            command.append('--no-rgb')
+                    if not render_lock.acquire(blocking=False):
+                        return self.reply(409, {'error':'A GPU render is already running'})
                     try:
-                        result=subprocess.run([sys.executable,str(ROOT/'dataset_pipline/pipeline.py'),
-                                               'preview','--config',str(tile['config'])],
-                                              cwd=ROOT,capture_output=True,text=True)
-                    finally:render_lock.release()
-                    log=(result.stdout+'\n'+result.stderr).strip()[-3000:]
-                    if result.returncode:return self.reply(500,{'error':log})
-                    return self.reply(200,{'log':log,'scene':str(tile['config'].parent)})
+                        proc = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+                    finally:
+                        render_lock.release()
+                    log = (proc.stdout + '\n' + proc.stderr).strip()[-3000:]
+                    if proc.returncode:
+                        if "ValueError: " in log:
+                            return self.reply(400, {"error": log.rsplit("ValueError: ", 1)[1]})
+                        return self.reply(500, {'error': log or f'Renderer exited with status {proc.returncode}'})
+                    return self.reply(200, {'log': log, 'scene': str(tile['config'].parent)})
+                if kind in ('route','route-preview','dop-view','height-view') and tile is not None:
+                    cfg, result, points, pixel, local = editor_route(tile, submitted)
                 if kind=='dop-view' and tile is not None:
-                    points=np.asarray(submitted['points'],float)
-                    if points.ndim!=2 or points.shape[1]!=2 or len(points)<4 or not np.isfinite(points).all():
-                        raise ValueError('Draw a route first to preview its DOP view')
-                    image,coverage,bounds=dop_view_preview(tile,points,submitted['height_agl_m'],
-                                                            submitted['tilt_from_nadir_deg'],
-                                                            submitted.get('camera_center_weight',tile['camera_center_weight']),
-                                                            submitted['frames'])
+                    image,coverage,bounds,warning=dop_view_preview(tile,cfg,result)
                     self.send_response(200);self.send_header('Content-Type','image/jpeg')
                     self.send_header('Content-Length',str(len(image)))
+                    if warning: self.send_header('X-View-Warning', warning)
                     self.send_header('X-DOP-Coverage',f'{coverage:.3f}')
                     self.send_header('X-DOP-Bounds',','.join(f'{v:.1f}' for v in bounds))
                     self.end_headers();self.wfile.write(image);return
                 if kind=='height-view' and tile is not None:
-                    with height_lock:image=height_view_preview(tile,submitted['points'],submitted['height_agl_m'],submitted['frames'])
+                    with height_lock:image=height_view_preview(cfg,result)
                     return self.reply(200,image,'image/png')
-                if kind=='generate' and tile is not None:
-                    if not tile['route'].is_file():raise ValueError('Save a route before generating')
-                    save_rgb=bool(submitted.get('rgb',True));save_depth=bool(submitted.get('depth',True))
-                    if not save_rgb and not save_depth:raise ValueError('Select RGB, depth, or both')
-                    if not render_lock.acquire(blocking=False):return self.reply(409,{'error':'A render is already running'})
-                    try:
-                        command=[sys.executable,str(ROOT/'dataset_pipline/pipeline.py'),
-                                 'generate','--config',str(tile['config'])]
-                        if save_depth:command.append('--depth')
-                        if not save_rgb:command.append('--no-rgb')
-                        result=subprocess.run(command,
-                                              cwd=ROOT,capture_output=True,text=True)
-                    finally:
-                        render_lock.release()
-                    log=(result.stdout+'\n'+result.stderr).strip()[-3000:]
-                    if result.returncode:return self.reply(500,{'error':log})
-                    return self.reply(200,{'log':log,'scene':str(tile['config'].parent)})
                 if kind not in ('route','route-preview') or tile is None:return self.reply(404,{'error':'Unknown DOP tile'})
-                points=np.asarray(submitted['points'],float)
-                if points.ndim!=2 or points.shape[1]!=2 or not 4<=len(points)<=20000:
-                    raise ValueError('Draw a continuous route with at least four points')
-                if not np.isfinite(points).all() or np.any(points<0) or np.any(points>1):
-                    raise ValueError('Route points must stay inside the DOP')
-                pixel=points*np.array([tile['width'],tile['height']])
-                if np.linalg.norm(np.diff(pixel,axis=0),axis=1).sum()<20:
-                    raise ValueError('Draw a longer route')
                 x0,y0,x1,y1=tile['bounds_local']
-                local=np.column_stack((x0+points[:,0]*(x1-x0),y1-points[:,1]*(y1-y0)))
-                world=local+np.asarray(tile['utm_offset'][:2])
-                world_bounds=np.asarray(tile['bounds_local'],float)+np.tile(np.asarray(tile['utm_offset'][:2]),2)
-                frames=int(submitted.get('frames',tile['frames']))
-                if frames<2 or frames>20000:raise ValueError('Frame count must be between 2 and 20000')
-                result=preview_route(world,world_bounds,frames,tile['sequence']['fps'],
-                                     tile['trajectory'])
-                metrics={k:v for k,v in result.items() if k not in ('xy','smooth')}
-                metrics['frames']=frames
-                height=float(submitted.get('height_agl_m',tile['agl_m']))
-                tilt=float(submitted.get('tilt_from_nadir_deg',tile['tilt_deg']))
-                aim=float(submitted.get('camera_center_weight',tile['camera_center_weight']))
-                if not tile['agl_min_m']<=height<=tile['agl_max_m']:
-                    raise ValueError('Height must stay within the reference AGL range')
-                if not 20<=tilt<=30:raise ValueError('Camera tilt must be between 20° and 30° from nadir')
-                if not 0<=aim<=1:raise ValueError('Camera aim must be between path and tile center')
-                smooth_local=result['smooth']-np.asarray(tile['utm_offset'][:2])
+                offset = np.asarray(tile['utm_offset'][:2])
+                world = local + offset
+                frames = cfg['sequence']['frames']
+                tilt = cfg['trajectory']['tilt_from_nadir_deg']
+                aim = cfg['trajectory']['camera_center_weight']
+                metrics = {k:v for k,v in result.items() if k not in ('xy','smooth','yaw')}
+                metrics['frames'] = frames
+                ids = np.linspace(0, frames-1, min(12, frames), dtype=int)
+                anchors = (result['xy'][ids] - [x0,y1]) / [x1-x0,y0-y1] * [tile['width'],tile['height']]
+                metrics['arrows'] = np.column_stack((anchors, result['yaw'][ids])).tolist()
+                smooth_local=result['smooth']
                 smooth_norm=np.column_stack(((smooth_local[:,0]-x0)/(x1-x0),
                                              (y1-smooth_local[:,1])/(y1-y0)))
                 smooth_pixel=smooth_norm*np.array([tile['width'],tile['height']])
@@ -311,15 +320,10 @@ def main():
                        'points_local_xy_m':local.tolist(),'points_world_xy_m':world.tolist(),
                        'points_smoothed_normalized':smooth_norm.tolist(),
                        'points_smoothed_pixel_xy':smooth_pixel.tolist(),
-                       'points_smoothed_world_xy_m':result['smooth'].tolist(),
+                       'points_smoothed_world_xy_m':(smooth_local+offset).tolist(),
                        'smoothing_m':result['smoothing_m'],'smooth_preview':metrics}
                 target=tile['route'];target.parent.mkdir(parents=True,exist_ok=True)
                 tmp=target.with_suffix('.json.tmp');tmp.write_text(json.dumps(route,indent=2));tmp.replace(target)
-                cfg=yaml.safe_load(tile['config'].read_text())
-                cfg['trajectory']['height_agl_m']=height
-                cfg['trajectory']['tilt_from_nadir_deg']=tilt
-                cfg['trajectory']['camera_center_weight']=aim
-                cfg['sequence']['frames']=frames
                 temp=tile['config'].with_suffix('.yaml.tmp')
                 temp.write_text(yaml.safe_dump(cfg,sort_keys=False));temp.replace(tile['config'])
                 state_path=args.save_path/'selected_tiles.json'

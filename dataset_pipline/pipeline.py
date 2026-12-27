@@ -16,26 +16,18 @@ import matplotlib.patheffects as path_effects
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
-from dataset_pipline.trajectory import make_forward_poses,export_ges,plan_altitude
-from dataset_pipline.planner import make_manual_route,challenge_report
-from dataset_pipline.collision import dsm_heights,validate as validate_collision
+from dataset_pipline.trajectory import check_tilt,make_forward_poses,export_ges,motion_metrics
+from dataset_pipline.planner import make_manual_route,challenge_report,altitude_profile
+from dataset_pipline.collision import validate as validate_collision
 from dataset_pipline.loader import SceneLoader,create_output_dirs
 from dataset_pipline.utils import (atomic_json,compact_output,check_video,check_depth,
-                                   crop_dop,frustum_hits)
+                                   crop_dop,frustum_hits,view_warning)
 from utils.pose import PoseLoader
 
 
 def prepare_manual(cfg, scene, assets):
     ref=assets.root;meta=assets.meta
-    tilt=float(cfg['trajectory']['tilt_from_nadir_deg'])
-    minimum_tilt=float(cfg['trajectory'].get('minimum_tilt_from_nadir_deg',20.))
-    maximum_tilt=float(cfg['trajectory'].get('maximum_tilt_from_nadir_deg',30.))
-    if tilt<minimum_tilt:
-        raise ValueError(f'Camera tilt {tilt:.1f}° is below the {minimum_tilt:.1f}° minimum; '
-                         'this would look too close to a satellite view. Move the route/crop inward '
-                         'or expand map coverage before rendering a more forward-facing view.')
-    if tilt>maximum_tilt:
-        raise ValueError(f'Camera tilt {tilt:.1f}° exceeds the {maximum_tilt:.1f}° maximum.')
+    tilt = check_tilt(cfg['trajectory'])
     frames=cfg['sequence']['frames']
     offset=np.asarray(meta['utm_offset'],float)
     dsm,dsm_bounds=assets.dsm();dsm_bounds=np.asarray(dsm_bounds,float)
@@ -44,47 +36,34 @@ def prepare_manual(cfg, scene, assets):
     # The editor has already cropped the DOP. Its image and bounds are the
     # exact map used for drawing, so planning must use them without recropping.
     crop_bounds=db
-    valid=np.isfinite(dsm)&(dsm>-9000)
-    world_bounds=crop_bounds+np.tile(offset[:2],2)
-    terrain=float(np.nanmedian(dsm[valid]))+offset[2]+cfg['map']['vertical_offset_m']
-    look_center=(world_bounds[:2]+world_bounds[2:])/2
-    look_center+=np.asarray(cfg['trajectory'].get('look_at_center_offset_xy_m',[0.,0.]))
-    cfg['trajectory'].update(look_at_z=terrain,
-                             look_at_center_xy=look_center.tolist())
-    positions=make_manual_route(cfg,terrain,world_bounds)
-    frames=cfg['sequence']['frames']
-    local=positions-offset
-    roof=dsm_heights(dsm,dsm_bounds,local[:,:2])
-    base=float(cfg['trajectory']['height_agl_m'])
-    positions[:,2]=plan_altitude(roof,base+cfg['map']['vertical_offset_m'],
-        cfg['trajectory']['safe_distance_m'],cfg['trajectory'].get('max_vertical_speed_mps',4.),
-        cfg['sequence']['fps'])+offset[2]
-    local=positions-offset
-    roof=dsm_heights(dsm,dsm_bounds,local[:,:2]);agl=local[:,2]-roof
-    cfg['trajectory']['look_at_z']=float(np.nanmedian(roof))+offset[2]+cfg['map']['vertical_offset_m']
+    world_bounds = crop_bounds + np.tile(offset[:2], 2)
+    xy = make_manual_route(cfg, world_bounds)
+    roof, altitude = altitude_profile(xy - offset[:2], cfg, dsm, dsm_bounds)
+    positions = np.column_stack((xy, altitude + offset[2]))
+    local = positions - offset
+    agl = altitude - roof
+    plan = cfg['trajectory']
+    center = (world_bounds[:2] + world_bounds[2:]) / 2 + np.asarray(plan.get('look_at_center_offset_xy_m', [0., 0.]))
+    plan.update(look_at_center_xy=center.tolist(), camera_tilt_lock_deg=tilt,
+                look_at_z=float(np.nanmedian(roof) + offset[2] + cfg['map']['vertical_offset_m']))
+    rot = make_forward_poses(positions, cfg)
+    plan['route_optimization'].update(motion_metrics(positions, rot, cfg))
     mesh_vertices,mesh_faces=assets.mesh()
     collision=validate_collision(local,dsm,dsm_bounds,mesh_vertices,mesh_faces,
                                  cfg['trajectory']['safe_distance_m'])
-    speed=np.linalg.norm(np.diff(positions,axis=0),axis=1)*cfg['sequence']['fps']
-    if speed.max()>cfg['trajectory']['max_speed_mps']*1.01:
-        i=int(np.argmax(speed));h=float(np.linalg.norm(np.diff(positions[:,:2],axis=0)[i])*cfg['sequence']['fps'])
-        v=float(abs(np.diff(positions[:,2])[i])*cfg['sequence']['fps'])
-        raise ValueError(f'Manual route exceeds max speed at frame {i}: {speed[i]:.2f} m/s (horizontal {h:.2f}, vertical {v:.2f})')
     floor=float(np.nanmedian(roof))
     mesh_xy=mesh_vertices[:,:2];mesh_bounds=np.r_[mesh_xy.min(0),mesh_xy.max(0)]
     texture_bounds=np.asarray(meta.get('render_dop',dop_info)['bounds'],float)
-    cfg['trajectory']['camera_tilt_lock_deg']=float(cfg['trajectory']['tilt_from_nadir_deg'])
-    rot=make_forward_poses(positions,cfg)
     hits=frustum_hits(local,rot,floor,cfg,dsm,dsm_bounds)
     ground_hits=hits[np.isfinite(hits[:,:,0])]
+    if not len(ground_hits):
+        raise ValueError('Camera view does not intersect the ground')
     hit_bounds=np.r_[ground_hits.min(0),ground_hits.max(0)]
     render_bounds=np.r_[np.minimum(crop_bounds[:2],hit_bounds[:2]),
                         np.maximum(crop_bounds[2:],hit_bounds[2:])]
-    if (np.any(render_bounds[:2]<dsm_bounds[:2]+2.) or np.any(render_bounds[2:]>dsm_bounds[2:]-2.) or
-        np.any(render_bounds[:2]<mesh_bounds[:2]+2.) or np.any(render_bounds[2:]>mesh_bounds[2:]-2.) or
-        np.any(render_bounds[:2]<texture_bounds[:2]+2.) or np.any(render_bounds[2:]>texture_bounds[2:]-2.)):
-        raise ValueError(f'View bounds {render_bounds.round(1).tolist()} exceed DSM {dsm_bounds.round(1).tolist()}, '
-                         f'mesh {mesh_bounds.round(1).tolist()}, or DOP {texture_bounds.round(1).tolist()}')
+    warning = view_warning(render_bounds, dsm_bounds, mesh_bounds, texture_bounds)
+    if warning:
+        raise ValueError(warning)
     inside=((hits[:,:,0]>=crop_bounds[0])&(hits[:,:,0]<=crop_bounds[2])&
             (hits[:,:,1]>=crop_bounds[1])&(hits[:,:,1]<=crop_bounds[3]))
     overlap=float(inside[np.isfinite(hits[:,:,0])].mean())
@@ -162,41 +141,12 @@ def prepare_manual(cfg, scene, assets):
     return doc
 
 
-def render_first_frame_gpu(cfg,scene,doc,assets):
-    import open3d as o3d
-    from open3d.visualization import rendering
-    offset=np.asarray(assets.meta['utm_offset'],np.float32)
-    vertices,faces=assets.mesh();dop,image=assets.dop(cfg['map']['dop_year'],render=True)
-    bounds=np.asarray(dop['bounds'],float)
-    mesh=o3d.geometry.TriangleMesh();mesh.vertices=o3d.utility.Vector3dVector(vertices)
-    mesh.triangles=o3d.utility.Vector3iVector(faces.astype(np.int32))
-    tri_xy=vertices[faces.reshape(-1),:2]
-    mesh.triangle_uvs=o3d.utility.Vector2dVector(np.column_stack(((tri_xy[:,0]-bounds[0])/(bounds[2]-bounds[0]),
-                                                                  (tri_xy[:,1]-bounds[1])/(bounds[3]-bounds[1]))))
-    material=rendering.MaterialRecord();material.shader='defaultUnlit'
-    material.albedo_img=o3d.geometry.Image(cv2.cvtColor(image,cv2.COLOR_BGR2RGB))
-    renderer=rendering.OffscreenRenderer(cfg['sequence']['width'],cfg['sequence']['height'])
-    renderer.scene.set_background([0.53,0.78,0.92,1.]);renderer.scene.add_geometry('city',mesh,material)
-    renderer.scene.camera.set_projection(cfg['sequence']['fov_vertical_deg'],
-        cfg['sequence']['width']/float(cfg['sequence']['height']),.1,100000.,rendering.Camera.FovType.Vertical)
-    pose=PoseLoader(str(scene/'trajectory.json'),utm_zone=cfg['map']['utm_zone']).get_pose(0)
-    position=(pose.position-offset).astype(np.float32);rotation=pose.rotation_matrix
-    forward=rotation@np.array([0.,0.,1.]);up=rotation@np.array([0.,-1.,0.])
-    up-=np.dot(up,forward)*forward;up/=np.linalg.norm(up)
-    renderer.scene.camera.look_at(position+forward*10000.,position,up)
-    frame=np.asarray(renderer.render_to_image())
-    path=scene/'preview'/'first_frame_rgb.png'
-    if not cv2.imwrite(str(path),cv2.cvtColor(frame,cv2.COLOR_RGB2BGR)):
-        raise IOError(f'Cannot save first-frame preview: {path}')
-    return path
-
-
-def render_gpu(cfg,scene,doc,assets,save_depth=False,save_rgb=True):
+def render_gpu(cfg,scene,doc,assets,save_depth=False,save_rgb=True,*,preview=False):
     """Render the DOP-textured mesh and optional depth with Open3D's GPU renderer."""
     import open3d as o3d
     from open3d.visualization import rendering
     meta=assets.meta
-    offset=np.asarray(meta['utm_offset'],np.float32)
+    offset=np.asarray(meta['utm_offset'],float)
     vertices,faces=assets.mesh()
     dop,image=assets.dop(cfg['map']['dop_year'],render=True)
     bounds=np.asarray(dop['bounds'],float);h=cfg['sequence']['height'];w=cfg['sequence']['width']
@@ -217,7 +167,9 @@ def render_gpu(cfg,scene,doc,assets,save_depth=False,save_rgb=True):
     loader=PoseLoader(str(scene/'trajectory.json'),utm_zone=cfg['map']['utm_zone'])
     n=len(doc['cameraFrames']);fps=cfg['sequence']['fps'];depth_dir=scene/'depth'
     video=scene/'video.mp4';partial=scene/'video.partial.mp4'
-    writer=cv2.VideoWriter(str(partial),cv2.VideoWriter_fourcc(*'mp4v'),fps,(w,h)) if save_rgb else None
+    if preview:
+        n, save_rgb, save_depth = 1, True, False
+    writer=cv2.VideoWriter(str(partial),cv2.VideoWriter_fourcc(*'mp4v'),fps,(w,h)) if save_rgb and not preview else None
     if writer is not None and not writer.isOpened():raise RuntimeError('Cannot open video writer')
     samples=[];sample_ids=set(np.linspace(0,n-1,min(9,n),dtype=int))
     try:
@@ -229,7 +181,13 @@ def render_gpu(cfg,scene,doc,assets,save_depth=False,save_rgb=True):
             renderer.scene.camera.look_at(position+forward*10000.,position,up)
             if save_rgb:
                 frame=np.asarray(renderer.render_to_image())
-                writer.write(cv2.cvtColor(frame,cv2.COLOR_RGB2BGR))
+                bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+                if preview:
+                    path = scene/'preview'/'first_frame_rgb.png'
+                    if not cv2.imwrite(str(path), bgr):
+                        raise IOError(f'Cannot save first-frame preview: {path}')
+                    return path
+                writer.write(bgr)
             if save_depth:
                 depth=np.asarray(renderer.render_to_depth_image(z_in_view_space=True),np.float32)
                 valid=np.isfinite(depth)&(depth>0)&(depth<99999.)
@@ -287,23 +245,24 @@ def run(cfg, command, save_depth=False, save_rgb=True):
         if len(rows)!=frames: raise ValueError('Pose row count mismatch')
         positions=np.asarray([[float(row[k]) for k in ('x','y','z')] for row in rows])
         if not np.isfinite(positions).all(): raise ValueError('Non-finite pose position')
-        speed=np.linalg.norm(np.diff(positions,axis=0),axis=1)*cfg['sequence']['fps']
-        if len(speed) and speed.max()>cfg['trajectory']['max_speed_mps']*1.01:
-            raise ValueError(f'Speed discontinuity: {speed.max():.2f} m/s')
+        from scipy.spatial.transform import Rotation
+        quats = [[float(row[k]) for k in ('qx', 'qy', 'qz', 'qw')] for row in rows]
+        motion_metrics(positions, Rotation.from_quat(quats).as_matrix(), cfg)
         print(f'Validated {frames} manual-route frames: {scene}')
         return
     assets=SceneLoader(cfg['map']['reference_scene'])
-    create_output_dirs(scene,depth=save_depth and command=='generate',
-                       clear_depth=save_depth and command=='generate')
+    create_output_dirs(scene)
     doc=prepare_manual(cfg,scene,assets)
     frames=cfg['sequence']['frames']
     if command=='plan':
         print(f'Planned {frames} manual-route frames: {scene}')
         return
     if command=='preview':
-        path=render_first_frame_gpu(cfg,scene,doc,assets)
+        path=render_gpu(cfg,scene,doc,assets,preview=True)
         print(f'First-frame RGB preview: {path}')
         return
+    if save_depth:
+        create_output_dirs(scene, depth=True, clear_depth=True)
     render_gpu(cfg,scene,doc,assets,save_depth,save_rgb)
     print(f'Complete: {scene}')
 

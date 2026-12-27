@@ -1,0 +1,110 @@
+[
+  {
+    "tile": "airport10/tile01",
+    "expected": 4000,
+    "depth_pngs": 4000,
+    "status": "verified"
+  },
+  {
+    "tile": "airport10/tile02",
+    "expected": 8000,
+    "depth_pngs": 8000,
+    "status": "verified"
+  },
+  {
+    "tile": "berliner_dom4/tile01",
+    "expected": 6000,
+    "depth_pngs": 6000,
+    "status": "verified"
+  },
+  {
+    "tile": "bundestag1/tile01",
+    "expected": 5000,
+    "depth_pngs": 5000,
+    "status": "verified"
+  },
+  {
+    "tile": "elsenstr/tile01",
+    "expected": 5000,
+    "depth_pngs": 5000,
+    "status": "verified"
+  },
+  {
+    "tile": "estrel/tile01",
+    "expected": 5000,
+    "depth_pngs": 5000,
+    "status": "verified"
+  },
+  {
+    "tile": "fernsehturm1/tile01",
+    "expected": 8000,
+    "depth_pngs": 8000,
+    "status": "verified"
+  },
+  {
+    "tile": "industrial9/tile01",
+    "expected": 6000,
+    "depth_pngs": 6000,
+    "status": "verified"
+  },
+  {
+    "tile": "mitte21/tile01",
+    "expected": 5000,
+    "depth_pngs": 5000,
+    "status": "verified"
+  },
+  {
+    "tile": "olympiastadion1/tile01",
+    "expected": 4000,
+    "depth_pngs": 4000,
+    "status": "verified"
+  },
+  {
+    "tile": "potsdamerplatz11/tile01",
+    "expected": 8000,
+    "depth_pngs": 8000,
+    "status": "verified"
+  },
+  {
+    "tile": "potsdamerplatz11/tile02",
+    "expected": 12000,
+    "depth_pngs": 12000,
+    "status": "verified"
+  },
+  {
+    "tile": "rural1/tile01",
+    "expected": 6000,
+    "depth_pngs": 6000,
+    "status": "verified"
+  },
+  {
+    "tile": "schloss_charlottenburg10/tile02",
+    "expected": 4000,
+    "depth_pngs": 4000,
+    "status": "verified"
+  },
+  {
+    "tile": "suburban9/tile02",
+    "expected": 5000,
+    "depth_pngs": 5000,
+    "status": "verified"
+  },
+  {
+    "tile": "tu_berlin1/tile01",
+    "expected": 8000,
+    "depth_pngs": 8000,
+    "status": "verified"
+  },
+  {
+    "tile": "wienerstr/tile01",
+    "expected": 7000,
+    "depth_pngs": 7000,
+    "status": "verified"
+  },
+  {
+    "tile": "zoologischer_garten1/tile01",
+    "expected": 7000,
+    "depth_pngs": 7000,
+    "status": "verified"
+  }
+]

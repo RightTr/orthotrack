@@ -82,18 +82,14 @@ def accept_candidate(candidate,root,ref_path):
     map_meta['render_dop']={'file':'render_dop.jpg','bounds':info['bounds']}
     save_json(map_ref/'meta.json',map_meta)
     cfg=yaml.safe_load((ROOT/'dataset_pipline/config/config.yaml').read_text())
-    cfg['sequence'].update(name=name,frames=1000,fov_vertical_deg=candidate['fov'])
+    cfg['sequence'].update(name=name,fov_vertical_deg=candidate['fov'])
     cfg['map'].update(reference_scene=str(map_ref),tile_dir=str(tile_dir),dop_year=year,
                       scene_name=name,crop_width_px=candidate['width'],
                       crop_height_px=candidate['height'])
     cfg['trajectory'].update(manual_route_file=str(tile_dir/f'{tile_id}.json'),
                              height_agl_m=candidate['agl_m'],reference_agl_m=candidate['agl_m'],
                              reference_agl_min_m=candidate['agl_min_m'],
-                             reference_agl_max_m=candidate['agl_max_m'],
-                             tilt_from_nadir_deg=float(np.clip(candidate['tilt_deg'],20.,30.)),
-                             minimum_tilt_from_nadir_deg=20.,maximum_tilt_from_nadir_deg=30.,
-                             camera_center_weight=1.,min_view_overlap_fraction=.1,max_view_crop_scale=5.,
-                             turn_slowdown_distance_m=25.,max_turn_rate_deg_s=35.)
+                             reference_agl_max_m=candidate['agl_max_m'])
     (tile_dir/'config.yaml').write_text(yaml.safe_dump(cfg,sort_keys=False))
     save_json(tile_dir/'crop.json',{'scene':scene,'tile':tile_id,'source_dop':candidate['source_dop'],
         'source_crop_xywh_px':[candidate['x0'],candidate['y0'],candidate['width'],candidate['height']],

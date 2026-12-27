@@ -6,34 +6,72 @@ from pyproj import Transformer
 from scipy.spatial.transform import Rotation
 
 
+def check_tilt(plan):
+    tilt = float(plan['tilt_from_nadir_deg'])
+    low = float(plan.get('minimum_tilt_from_nadir_deg', 0.))
+    high = float(plan.get('maximum_tilt_from_nadir_deg', 70.))
+    if not low <= tilt <= high:
+        raise ValueError(f'Tilt {tilt:g}° is outside {low:g}°–{high:g}° from nadir. Lower angles look more directly down.')
+    return tilt
+
+
+def rate_limited_heading(xy, center, plan, fps):
+    """Bound the unwrapped aim angle with symmetric forward/backward envelopes."""
+    # The local tangent follows the direction of travel even on tight bends.
+    # One-sided endpoint differences keep the final frame facing forward.
+    direction = np.gradient(xy, axis=0)
+    toward = np.asarray(center) - xy
+    weight = float(plan.get('camera_center_weight', 0.))
+    if not 0 <= weight <= 1:
+        raise ValueError('Camera aim must be between 0 and 1')
+    def unit(v):
+        return v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-9)
+
+    aim = (1 - weight) * unit(direction) + weight * unit(toward)
+    valid = np.flatnonzero(np.linalg.norm(aim, axis=1) > 1e-8)
+    if not len(valid):
+        raise ValueError('Camera aim is undefined along the entire route')
+    angle = np.unwrap(np.arctan2(aim[valid, 1], aim[valid, 0]))
+    yaw = np.interp(np.arange(len(xy)), valid, angle)
+    step = np.deg2rad(plan['max_turn_rate_deg_s']) / fps
+    # At an abrupt change, start turning early and finish after the bend.
+    lower, upper = yaw.copy(), yaw.copy()
+    for lo, hi in ((lower, upper), (lower[::-1], upper[::-1])):
+        for i in range(1, len(yaw)):
+            lo[i] = max(lo[i], lo[i-1] - step)
+            hi[i] = min(hi[i], hi[i-1] + step)
+    return (lower + upper) / 2
+
+
 def make_forward_poses(positions, cfg):
-    plan=cfg['trajectory']
-    arc=np.r_[0,np.cumsum(np.linalg.norm(np.diff(positions[:,:2],axis=0),axis=1))]
-    look=float(plan['heading_lookahead_m'])
-    if look <= 0: raise ValueError('heading_lookahead_m must be positive')
-    ahead=np.minimum(arc+look,arc[-1]); behind=np.maximum(arc-look,0)
-    front=np.column_stack([np.interp(ahead,arc,positions[:,j]) for j in range(2)])
-    back=np.column_stack([np.interp(behind,arc,positions[:,j]) for j in range(2)])
-    direction=front-positions[:,:2]
-    terminal=np.linalg.norm(direction,axis=1)<1e-8
-    direction[terminal]=positions[terminal,:2]-back[terminal]
-    heading=np.unwrap(np.arctan2(direction[:,1],direction[:,0]))
-    direction=np.column_stack((np.cos(heading),np.sin(heading)))
-    center=np.asarray(plan['look_at_center_xy'],float)
-    toward_center=center-positions[:,:2]
-    toward_center/=np.maximum(np.linalg.norm(toward_center,axis=1,keepdims=True),1e-9)
-    weight=float(plan.get('camera_center_weight',.5))
-    direction=(1-weight)*direction+weight*toward_center
-    direction/=np.maximum(np.linalg.norm(direction,axis=1,keepdims=True),1e-9)
-    vertical=positions[:,2]-float(plan['look_at_z'])
-    if np.any(vertical<=0): raise ValueError('Camera must stay above its look-at surface')
-    angle=np.deg2rad(float(plan['camera_tilt_lock_deg']))
-    horizontal=direction*(np.tan(angle)*vertical)[:,None]
-    forward=np.column_stack((horizontal,-vertical))
-    forward/=np.maximum(np.linalg.norm(forward,axis=1)[:,None],1e-9)
-    right=np.cross(forward,[0.,0.,1.]);right/=np.linalg.norm(right,axis=1)[:,None]
-    down=np.cross(forward,right)
-    return np.stack((right,down,forward),axis=2)
+    plan = cfg['trajectory']
+    if np.any(positions[:, 2] <= plan['look_at_z']):
+        raise ValueError('Camera must stay above its look-at surface')
+    yaw = rate_limited_heading(positions[:, :2], plan['look_at_center_xy'], plan, cfg['sequence']['fps'])
+    tilt = np.deg2rad(plan['camera_tilt_lock_deg'])
+    c, s = np.cos(yaw), np.sin(yaw)
+    forward = np.column_stack((c*np.sin(tilt), s*np.sin(tilt), np.full_like(c, -np.cos(tilt))))
+    # In ENU a camera facing east has south on its image right.
+    # OpenCV camera axes are right, down, forward, including at nadir.
+    right = np.column_stack((s, -c, np.zeros_like(c)))
+    return np.stack((right, np.cross(forward, right), forward), axis=2)
+
+
+def motion_metrics(positions, rotations, cfg):
+    """Check actual 3D speed and shortest SO(3) angle between consecutive frames."""
+    fps = cfg['sequence']['fps']
+    plan = cfg['trajectory']
+    delta = np.diff(positions, axis=0)
+    relative = rotations[:-1].transpose(0, 2, 1) @ rotations[1:]
+    angles = Rotation.from_matrix(relative).magnitude()
+    peaks = dict(max_speed_mps=float(np.linalg.norm(delta, axis=1).max()*fps),
+                 max_vertical_speed_mps=float(np.abs(delta[:, 2]).max()*fps),
+                 max_camera_rate_deg_s=float(np.rad2deg(angles.max())*fps))
+    for key, peak in peaks.items():
+        limit = plan['max_turn_rate_deg_s' if key == 'max_camera_rate_deg_s' else key]
+        if not np.isfinite(peak) or peak > limit + 1e-5:
+            raise ValueError(f'{key} reached {peak:.3f} (limit {limit}). Add frames or smooth the route.')
+    return peaks
 
 
 def plan_altitude(ground, agl, clearance, max_vertical_speed, fps):

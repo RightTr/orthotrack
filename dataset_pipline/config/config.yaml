@@ -9,19 +9,18 @@ depth:
 
 trajectory:
   manual_route_file: ""
-  max_speed_mps: 15.0
-  max_vertical_speed_mps: 4.0
+  max_speed_mps: 8.0
+  max_vertical_speed_mps: 3.0
   height_agl_m: 120.0
-  tilt_from_nadir_deg: 25.0
-  minimum_tilt_from_nadir_deg: 20.0
-  maximum_tilt_from_nadir_deg: 30.0
-  camera_center_weight: 1.0
+  tilt_from_nadir_deg: 55.0
+  minimum_tilt_from_nadir_deg: 0.0
+  maximum_tilt_from_nadir_deg: 70.0
+  camera_center_weight: 0.0
   min_view_overlap_fraction: 0.1
   max_view_crop_scale: 5.0
-  turn_slowdown_distance_m: 25.0
-  max_turn_rate_deg_s: 35.0
-  heading_lookahead_m: 35.0
-  route_smoothing_m: 8.0
+  turn_slowdown_distance_m: 45.0
+  max_turn_rate_deg_s: 6.0  # path heading and camera rotation
+  route_smoothing_m: 20.0
   safe_distance_m: 3.0
 
 map:

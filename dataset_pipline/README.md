@@ -4,15 +4,16 @@ Create UAV sequences from a hand-cropped DOP tile and a drawn 2D route. Renderin
 
 ## Start the editor
 
-From the OrthoTrack repository root:
+Run from the OrthoTrack repository root.
 
 ```bash
-python dataset_pipline/route_editor/app.py \
-  --ref-path /path/to/MovingDrone_Ref \
-  --host 0.0.0.0 --port 8765
+conda activate dualmap
+EGL_PLATFORM=surfaceless python dataset_pipline/route_editor/app.py \
+  --ref-path /mnt/Data/RIght/MovingDrone_Ref \
+  --host 127.0.0.1 --port 8765
 ```
 
-Open [http://localhost:8765](http://localhost:8765). Tiles are saved under the reference path by default. Pass `--save-path /path/to/MovingDrone_Tiles` to save them elsewhere. A tile is stored as `<save-path>/<scene>/tile01/`.
+Open [http://localhost:8765](http://localhost:8765). New tiles go to `/mnt/Data/RIght/MovingDrone_Final` by default. Use `--save-path` to override this directory. A tile is stored as `<save-path>/<scene>/tile01/`.
 
 ## Create and render a tile
 
@@ -21,13 +22,15 @@ Open [http://localhost:8765](http://localhost:8765). Tiles are saved under the r
 3. Click **Plan + Preview first RGB**. Adjust the route or frame count if planning fails. More frames give the UAV more time to travel the same route, reducing its speed.
 4. In **Generate data**, select the saved tile and choose **RGB video**, **Depth maps**, or both.
 
-Tiles are saved under their scene, for example:
+Each scene has a directory containing its tiles.
 
 ```text
-MovingDrone_Tiles/airport10/tile01/
+/mnt/Data/RIght/MovingDrone_Final/airport10/tile01/
 ```
 
-The editor's default camera tilt range is 20°–30° from nadir. Generation requires the OrthoTrack GPU rendering environment with Open3D/EGL.
+New tiles use a camera tilt of 55° from nadir (0°–70° allowed). The defaults in `config/config.yaml` limit 3D speed to 8 m/s, vertical speed to 3 m/s, and both flight heading and camera rotation to 6°/s. At 15 FPS this allows 0.4° per frame. **Max speed** and **Max turn & camera** are saved per tile. The planner reserves part of the speed budget for altitude changes, slows down near bends, and starts rotating the camera before sharp changes of aim. The camera may temporarily point away from its requested target. The editor shows horizontal speed and the recommended frame count. See `plan_report.json` for the final 3D and angular peaks.
+
+ Generation requires the OrthoTrack GPU rendering environment with Open3D/EGL.
 
 ## Command line
 

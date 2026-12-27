@@ -89,3 +89,14 @@ def frustum_hits(local,rot,floor,cfg,dsm,bounds):
 
 
 
+def view_warning(render_bounds, dsm_bounds, mesh_bounds, texture_bounds):
+    limits = np.asarray([dsm_bounds, mesh_bounds, texture_bounds])
+    low = limits[:, :2].max(axis=0) + 2.
+    high = limits[:, 2:].min(axis=0) - 2.
+    excess = np.r_[low - render_bounds[:2], render_bounds[2:] - high]
+    sides = [f'{value:.1f} m {side}' for side, value in
+             zip(('west', 'south', 'east', 'north'), excess) if value > 0]
+    if sides:
+        return ('View exceeds available area (2 m margin) by ' + ', '.join(sides)
+                + '. Reduce height or tilt, or move the route and crop inward.')
+    return ''

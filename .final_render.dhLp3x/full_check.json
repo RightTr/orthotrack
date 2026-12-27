@@ -1,0 +1,92 @@
+{
+  "airport10/tile02": {
+    "frames": 8000,
+    "min_valid_depth_fraction": 0.9999980709876544,
+    "ok": true
+  },
+  "potsdamerplatz11/tile01": {
+    "frames": 8000,
+    "min_valid_depth_fraction": 0.9998263888888889,
+    "ok": true
+  },
+  "potsdamerplatz11/tile02": {
+    "frames": 12000,
+    "min_valid_depth_fraction": 0.9993614969135802,
+    "ok": true
+  },
+  "fernsehturm1/tile01": {
+    "frames": 8000,
+    "min_valid_depth_fraction": 0.9998919753086419,
+    "ok": true
+  },
+  "tu_berlin1/tile01": {
+    "frames": 8000,
+    "min_valid_depth_fraction": 0.9999961419753086,
+    "ok": true
+  },
+  "wienerstr/tile01": {
+    "frames": 7000,
+    "min_valid_depth_fraction": 0.999994212962963,
+    "ok": true
+  },
+  "zoologischer_garten1/tile01": {
+    "frames": 7000,
+    "min_valid_depth_fraction": 0.9999980709876544,
+    "ok": true
+  },
+  "rural1/tile01": {
+    "frames": 6000,
+    "min_valid_depth_fraction": 0.9999980709876544,
+    "ok": true
+  },
+  "industrial9/tile01": {
+    "frames": 6000,
+    "min_valid_depth_fraction": 0.9999922839506172,
+    "ok": true
+  },
+  "estrel/tile01": {
+    "frames": 5000,
+    "min_valid_depth_fraction": 1.0,
+    "ok": true
+  },
+  "berliner_dom4/tile01": {
+    "frames": 6000,
+    "min_valid_depth_fraction": 0.9999980709876544,
+    "ok": true
+  },
+  "mitte21/tile01": {
+    "frames": 5000,
+    "min_valid_depth_fraction": 0.999994212962963,
+    "ok": true
+  },
+  "bundestag1/tile01": {
+    "frames": 5000,
+    "min_valid_depth_fraction": 1.0,
+    "ok": true
+  },
+  "suburban9/tile02": {
+    "frames": 5000,
+    "min_valid_depth_fraction": 0.9999672067901234,
+    "ok": true
+  },
+  "airport10/tile01": {
+    "frames": 4000,
+    "min_valid_depth_fraction": 1.0,
+    "ok": true
+  },
+  "elsenstr/tile01": {
+    "frames": 5000,
+    "min_valid_depth_fraction": 0.9999980709876544,
+    "ok": true
+  },
+  "olympiastadion1/tile01": {
+    "frames": 4000,
+    "min_valid_depth_fraction": 1.0,
+    "ok": true
+  },
+  "schloss_charlottenburg10/tile02": {
+    "frames": 4000,
+    "min_valid_depth_fraction": 0.9999864969135802,
+    "ok": true
+  }
+}

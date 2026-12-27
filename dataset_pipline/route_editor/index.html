@@ -18,9 +18,11 @@ button:disabled{opacity:.5}button.primary{background:#1769aa;color:white}
 <button id="accept" class="primary" disabled>Confirm crop</button>
 <label>Selected tile <select id="tile"><option value="">Choose a tile</option></select></label>
 <label>Height AGL (m) <input id="height" type="number" step="1"></label>
-<label>Tilt from nadir (°) <input id="tilt" type="number" min="20" max="30" step="0.5"></label>
+<label>Tilt from nadir (°) <input id="tilt" type="number" min="0" max="70" step="0.5"></label>
 <label>Frames <input id="frames" type="number" min="2" max="20000" step="1"></label>
-<label>Camera aim (Flight path 0 ↔ Tile center 1) <input id="aim" type="range" min="0" max="1" step="0.05"><span id="aimLabel"></span></label>
+<label>Max speed (m/s) <input id="speedLimit" type="number" min="0.1" step="0.5"></label>
+<label>Max turn &amp; camera (°/s) <input id="turnLimit" type="number" min="0.1" step="0.5"></label>
+<label>Camera aim (Forward 0 ↔ Tile center 1) <input id="aim" type="range" min="0" max="1" step="0.05"><span id="aimLabel"></span></label><button type="button" id="faceForward">Face along route</button>
 <button id="undo">Undo stroke</button><button id="save" class="primary">Save route</button><button id="planPreview">Plan + Preview first RGB</button></div>
 <div id="info"></div><div id="legend"><b style="color:#d98b00">Yellow: hand-drawn route</b><b style="color:#008da8">Blue: smoothed route</b><b style="color:#ed4b00">Orange arrows: camera forward direction</b></div><div id="status"></div>
 <div id="stage"><img id="map"><canvas id="draw"></canvas></div>
@@ -40,18 +42,23 @@ let scenes=[],tiles=[],source=null,currentTile=null,mode='crop',rect=null,start=
 function note(s){$('status').textContent=s}
 function dist(a,b){return Math.hypot(a[0]-b[0],a[1]-b[1])}
 function pos(e){const r=canvas.getBoundingClientRect();return [(e.clientX-r.left)*canvas.width/r.width,(e.clientY-r.top)*canvas.height/r.height]}
+function routeBody(){
+ return JSON.stringify({
+  points:points.map(([x,y])=>[x/canvas.width,y/canvas.height]),
+  frames:Number($('frames').value),height_agl_m:Number($('height').value),
+  tilt_from_nadir_deg:Number($('tilt').value),camera_center_weight:Number($('aim').value),
+  max_speed_mps:Number($('speedLimit').value),max_turn_rate_deg_s:Number($('turnLimit').value)
+ });
+}
+function motionSummary(m){
+ const hint=m.feasible?'':(' · '+m.error);
+ return m.frames+' frames · XY '+m.max_speed_mps.toFixed(2)+' m/s · turn '+m.max_turn_rate_deg_s.toFixed(2)+'°/s · camera '+m.max_camera_rate_deg_s.toFixed(2)+'°/s'+hint;
+}
 function drawCameraArrows(){
  if(!currentTile||smoothPoints.length<2)return;
- const [x0,y0,x1,y1]=currentTile.bounds_local,cx=canvas.width/2,cy=canvas.height/2;
- const wx=canvas.width/(x1-x0),wy=canvas.height/(y1-y0),arc=[0];
- for(let i=1;i<smoothPoints.length;i++)arc.push(arc.at(-1)+Math.hypot((smoothPoints[i][0]-smoothPoints[i-1][0])/wx,(smoothPoints[i][1]-smoothPoints[i-1][1])/wy));
- const step=Math.max(1,Math.floor(smoothPoints.length/12)),look=currentTile.heading_lookahead_m||35,weight=Number($('aim').value);
  ctx.save();ctx.strokeStyle='#ed4b00';ctx.fillStyle='#ed4b00';ctx.lineWidth=3;
- for(let i=Math.floor(smoothPoints.length/14);i<smoothPoints.length-1;i+=step){
-  const p=smoothPoints[i],j=arc.findIndex((d,k)=>k>i&&d>=arc[i]+look),q=smoothPoints[j<0?smoothPoints.length-1:j];
-  let dx=(q[0]-p[0])/wx,dy=-(q[1]-p[1])/wy,n=Math.hypot(dx,dy);if(n<1e-5)continue;dx/=n;dy/=n;
-  let tx=(cx-p[0])/wx,ty=-(cy-p[1])/wy,tn=Math.hypot(tx,ty);if(tn>1e-5){tx/=tn;ty/=tn;dx=(1-weight)*dx+weight*tx;dy=(1-weight)*dy+weight*ty;n=Math.hypot(dx,dy);if(n>1e-5){dx/=n;dy/=n}}
-  const ex=p[0]+dx*38,ey=p[1]-dy*38,a=Math.atan2(ey-p[1],ex-p[0]);
+ for(const [x,y,yaw] of smoothMetrics?.arrows||[]){
+  const p=[x,y],ex=x+38*Math.cos(yaw),ey=y-38*Math.sin(yaw),a=-yaw;
   ctx.beginPath();ctx.moveTo(p[0],p[1]);ctx.lineTo(ex,ey);ctx.stroke();ctx.beginPath();ctx.moveTo(ex,ey);ctx.lineTo(ex-10*Math.cos(a-.5),ey-10*Math.sin(a-.5));ctx.lineTo(ex-10*Math.cos(a+.5),ey-10*Math.sin(a+.5));ctx.closePath();ctx.fill();
  }
  ctx.restore();
@@ -72,27 +79,29 @@ function draw(){
 }
 async function requestSmooth(){
  if(mode!=='route'||!currentTile||points.length<4)return;
- const id=++previewId,p=points.map(([x,y])=>[x/canvas.width,y/canvas.height]);note('Computing smoothed route…');
- try{const r=await fetch('/route-preview/'+encodeURIComponent(currentTile.name),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({points:p,frames:Number($('frames').value)})}),d=await r.json();
+ const id=++previewId;note('Computing smoothed route…');
+ try{const r=await fetch('/route-preview/'+encodeURIComponent(currentTile.name),{method:'POST',headers:{'Content-Type':'application/json'},body:routeBody()}),d=await r.json();
   if(!r.ok)throw Error(d.error||'Server returned '+r.status);if(id!==previewId)return;
   smoothPoints=d.points_pixel_xy;smoothMetrics=d.metrics;draw();const m=smoothMetrics;
-  note((m.feasible?'Route preview':'Route exceeds limits')+' · '+m.frames+' frames · '+m.max_speed_mps.toFixed(1)+' m/s · turn '+m.max_turn_rate_deg_s.toFixed(1)+'°/s');
+  note(motionSummary(m));
  }catch(error){if(id===previewId)note('Smoothing preview failed: '+error.message)}
 }
 async function requestDopView(){
  if(mode!=='route'||!currentTile||points.length<4)return;
- const id=++viewPreviewId,p=points.map(([x,y])=>[x/canvas.width,y/canvas.height]);
+ const id=++viewPreviewId;
  $('viewStatus').textContent='Updating DOP view…';
- try{const r=await fetch('/dop-view/'+encodeURIComponent(currentTile.name),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({points:p,height_agl_m:Number($('height').value),tilt_from_nadir_deg:Number($('tilt').value),camera_center_weight:Number($('aim').value),frames:Number($('frames').value)})});
+ try{const r=await fetch('/dop-view/'+encodeURIComponent(currentTile.name),{method:'POST',headers:{'Content-Type':'application/json'},body:routeBody()});
   if(!r.ok){const d=await r.json();throw Error(d.error||'Preview failed')}const blob=await r.blob();if(id!==viewPreviewId)return;
   if($('viewImage').dataset.url)URL.revokeObjectURL($('viewImage').dataset.url);const url=URL.createObjectURL(blob);$('viewImage').src=url;$('viewImage').dataset.url=url;
-  $('viewStatus').textContent='DOP coverage: '+Math.round(Number(r.headers.get('X-DOP-Coverage'))*100)+'% · Height '+$('height').value+' m AGL · Tilt '+$('tilt').value+'° from nadir';
+  const warning=r.headers.get('X-View-Warning');
+  $('viewStatus').style.color=warning?'#cd5200':'';
+  $('viewStatus').textContent=warning||'DOP coverage: '+Math.round(Number(r.headers.get('X-DOP-Coverage'))*100)+'% · Height '+$('height').value+' m AGL · Tilt '+$('tilt').value+'° from nadir';
  }catch(error){if(id===viewPreviewId)$('viewStatus').textContent='DOP preview failed: '+error.message}
 }
 async function requestHeightView(){
  if(mode!=='route'||!currentTile||points.length<4)return;
- const id=++heightPreviewId,p=points.map(([x,y])=>[x/canvas.width,y/canvas.height]);$('heightStatus').textContent='Building mesh height view…';
- try{const r=await fetch('/height-view/'+encodeURIComponent(currentTile.name),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({points:p,height_agl_m:Number($('height').value),frames:Number($('frames').value)})});
+ const id=++heightPreviewId;$('heightStatus').textContent='Building mesh height view…';
+ try{const r=await fetch('/height-view/'+encodeURIComponent(currentTile.name),{method:'POST',headers:{'Content-Type':'application/json'},body:routeBody()});
   if(!r.ok){const d=await r.json();throw Error(d.error||'Height view failed')}const blob=await r.blob();if(id!==heightPreviewId)return;
   if($('heightImage').dataset.url)URL.revokeObjectURL($('heightImage').dataset.url);const url=URL.createObjectURL(blob);$('heightImage').src=url;$('heightImage').dataset.url=url;$('heightStatus').textContent='Mesh height and UAV altitude are shown in local meters.';
  }catch(error){if(id===heightPreviewId)$('heightStatus').textContent='Height view failed: '+error.message}
@@ -114,7 +123,7 @@ async function refreshTiles(){tiles=await(await fetch('/api/tiles')).json();cons
  if(tiles.some(t=>t.name===selected&&t.saved))gen.value=selected;updateGenerateButton()}
 function updateGenerateButton(){const t=tiles.find(t=>t.name===$('generateTile').value);$('generate').disabled=!t||!t.saved||(!$('renderRGB').checked&&!$('renderDepth').checked)}
 async function loadSource(s){mode='crop';currentTile=null;points=[];rect=null;history=[];routeSaved=false;$('dopPreview').hidden=true;$('heightPreview').hidden=true;$('firstFramePreview').hidden=true;$('accept').disabled=true;source=await(await fetch('/api/source/'+encodeURIComponent(s))).json();setImage('/source-image/'+encodeURIComponent(s));note('Drag on the full reference DOP to select a crop')}
-async function chooseTile(n){const t=tiles.find(t=>t.name===n);if(!t)return;currentTile=t;mode='route';rect=null;points=[];smoothPoints=[];smoothMetrics=null;history=[];routeSaved=false;previewId++;viewPreviewId++;heightPreviewId++;$('firstFramePreview').hidden=true;$('dopPreview').hidden=false;$('heightPreview').hidden=false;$('tile').value=n;$('height').min=t.agl_min_m;$('height').max=t.agl_max_m;$('height').value=t.height_agl_m;$('tilt').value=t.tilt_deg;$('frames').value=t.frames;$('aim').value=t.camera_center_weight;$('aimLabel').textContent=Number(t.camera_center_weight).toFixed(2);source={width:t.width,height:t.height,agl:[t.agl_min_m,t.agl_m,t.agl_max_m],tilt:t.tilt_deg};$('accept').disabled=true;setImage('/dop/'+encodeURIComponent(n));const r=await fetch('/route/'+encodeURIComponent(n));if(r.ok){const saved=await r.json();points=saved.points_pixel_xy||[];smoothPoints=saved.points_smoothed_pixel_xy||[];smoothMetrics=saved.smooth_preview||null;routeSaved=true}draw();if(smoothPoints.length){note('Loaded saved route · '+t.frames+' frames');requestSmooth();updateCameraPreview()}else{note('Draw a 2D route on the cropped DOP');requestSmooth()}}
+async function chooseTile(n){const t=tiles.find(t=>t.name===n);if(!t)return;currentTile=t;mode='route';rect=null;points=[];smoothPoints=[];smoothMetrics=null;history=[];routeSaved=false;previewId++;viewPreviewId++;heightPreviewId++;$('firstFramePreview').hidden=true;$('dopPreview').hidden=false;$('heightPreview').hidden=false;$('tile').value=n;$('height').value=t.height_agl_m;$('tilt').min=t.tilt_min;$('tilt').max=t.tilt_max;$('tilt').value=t.tilt_deg;$('frames').value=t.frames;$('speedLimit').value=t.max_speed_mps;$('turnLimit').value=t.max_turn_rate_deg_s;$('aim').value=t.camera_center_weight;$('aimLabel').textContent=Number(t.camera_center_weight).toFixed(2);source={width:t.width,height:t.height,agl:[t.agl_min_m,t.agl_m,t.agl_max_m],tilt:t.tilt_deg};$('accept').disabled=true;setImage('/dop/'+encodeURIComponent(n));const r=await fetch('/route/'+encodeURIComponent(n));if(r.ok){const saved=await r.json();points=saved.points_pixel_xy||[];smoothPoints=saved.points_smoothed_pixel_xy||[];smoothMetrics=saved.smooth_preview||null;routeSaved=true}draw();if(smoothPoints.length){note('Loaded saved route · '+t.frames+' frames');requestSmooth();updateCameraPreview()}else{note('Draw a 2D route on the cropped DOP');requestSmooth()}}
 $('scene').onchange=async()=>{await refreshTiles();$('tile').value='';loadSource($('scene').value)};
 $('tile').onchange=e=>{if(e.target.value)chooseTile(e.target.value)};
 $('back').onclick=()=>loadSource($('scene').value);
@@ -124,13 +133,17 @@ $('accept').onclick=async()=>{if(mode!=='crop'||!rect)return;const r=[rect[0]/ca
   if(!response.ok)throw Error(data.error||'Server returned '+response.status);cropSaved=true;await refreshTiles();await chooseTile(data.name);note('Crop saved: '+data.name)
  }catch(error){note((cropSaved?'Crop saved, but tile refresh failed: ':'Crop failed: ')+error.message);button.disabled=false}};
 async function saveCurrentRoute(){if(mode!=='route'||!currentTile||points.length<4){note('Confirm a crop and draw a route first');return false}
- const p=points.map(([x,y])=>[x/canvas.width,y/canvas.height]),r=await fetch('/route/'+encodeURIComponent(currentTile.name),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({points:p,height_agl_m:Number($('height').value),tilt_from_nadir_deg:Number($('tilt').value),camera_center_weight:Number($('aim').value),frames:Number($('frames').value)})}),d=await r.json();if(!r.ok){note('Save failed: '+d.error);return false}smoothPoints=d.points_pixel_xy;smoothMetrics=d.metrics;routeSaved=true;note((d.metrics.feasible?'Saved':'Saved; adjust the frame count to meet speed/turn limits')+' · '+d.frames+' frames · '+d.metrics.max_speed_mps.toFixed(1)+' m/s · '+d.saved);draw();refreshTiles();return true}
+ const r=await fetch('/route/'+encodeURIComponent(currentTile.name),{method:'POST',headers:{'Content-Type':'application/json'},body:routeBody()}),d=await r.json();if(!r.ok){note('Save failed: '+d.error);return false}smoothPoints=d.points_pixel_xy;smoothMetrics=d.metrics;routeSaved=true;note('Saved · '+motionSummary(d.metrics)+' · '+d.saved);draw();refreshTiles();return true}
 $('save').onclick=saveCurrentRoute;
-$('planPreview').onclick=async()=>{if(!routeSaved&&!await saveCurrentRoute())return;const button=$('planPreview');button.disabled=true;$('firstFramePreview').hidden=false;$('firstFrameStatus').textContent='Planning route and rendering the first RGB frame on GPU…';
+$('planPreview').onclick=async()=>{if(!routeSaved&&!await saveCurrentRoute())return;if(smoothMetrics?.feasible===false){note(smoothMetrics.error);return}const button=$('planPreview');button.disabled=true;$('firstFramePreview').hidden=false;$('firstFrameStatus').textContent='Planning route and rendering the first RGB frame on GPU…';
  try{const r=await fetch('/plan-preview/'+encodeURIComponent(currentTile.name),{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}),d=await r.json();if(!r.ok)throw Error(d.error||'Plan preview failed');$('firstFrameImage').src='/preview-image/'+encodeURIComponent(currentTile.name)+'?t='+Date.now();$('firstFrameStatus').textContent='Plan passed · '+$('frames').value+' frames · '+d.scene}
  catch(error){$('firstFrameStatus').textContent='Planning/preview failed: '+error.message}finally{button.disabled=false}};
-$('height').oninput=()=>{routeSaved=false;$('firstFramePreview').hidden=true;draw()};$('tilt').oninput=()=>{routeSaved=false;$('firstFramePreview').hidden=true;draw()};$('frames').oninput=()=>{routeSaved=false;$('firstFramePreview').hidden=true;draw()};$('aim').oninput=()=>{$('aimLabel').textContent=Number($('aim').value).toFixed(2);routeSaved=false;$('firstFramePreview').hidden=true;draw()};$('height').onchange=updateCameraPreview;$('tilt').onchange=requestDopView;$('aim').onchange=requestDopView;$('frames').onchange=requestSmooth;
- $('drawTab').onclick=()=>{$('drawPanel').hidden=false;$('generatePanel').hidden=true;$('drawTab').classList.add('primary');$('generateTab').classList.remove('primary')};
+$('faceForward').onclick=()=>{const aim=$('aim');aim.value=0;aim.oninput();aim.onchange()};
+for(const key of ['height','tilt','frames','aim','speedLimit','turnLimit']){
+ $(key).oninput=()=>{previewId++;routeSaved=false;$('firstFramePreview').hidden=true;$('aimLabel').textContent=Number($('aim').value).toFixed(2)};
+ $(key).onchange=()=>{requestSmooth();updateCameraPreview()};
+}
+$('drawTab').onclick=()=>{$('drawPanel').hidden=false;$('generatePanel').hidden=true;$('drawTab').classList.add('primary');$('generateTab').classList.remove('primary')};
  $('generateTab').onclick=()=>{$('drawPanel').hidden=true;$('generatePanel').hidden=false;$('generateTab').classList.add('primary');$('drawTab').classList.remove('primary');refreshTiles()};
  $('generateTile').onchange=updateGenerateButton;
  $('renderRGB').onchange=updateGenerateButton;$('renderDepth').onchange=updateGenerateButton;
